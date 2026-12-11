@@ -2257,10 +2257,10 @@ function loadDay() {
         let rawBalance = hasVal ? savedVal : '0';
         bodyNH.innerHTML += `<tr><td style="font-weight:bold">${bank.short}</td><td align="right" style="color:var(--primary); font-weight:bold; font-size:16px;">${valDisplay}</td><td align="center"><button class="btn-sm" style="border-radius:50%; width:28px; height:28px; padding:0; line-height:1; font-weight:bold;" onclick="openBankInfo('${bank.full}', '${bank.short}', '${rawBalance !== '0' ? formatTien(cleanTien(rawBalance)) + ' đ' : '0 đ'}')">i</button></td></tr>`;
     });
-
     renderQuy(data.quy || []);
     renderSTK(data.stk || []);
     calcTotal();
+    autoSyncFundDepositsForCurrentDay();
 }
 
 // =====================================
@@ -4286,40 +4286,68 @@ function quickOpenKeHoach() {
     let token = btoa(unescape(encodeURIComponent(JSON.stringify(payload))));
     window.open(KEHOACH_APP_URL + "#sso=" + encodeURIComponent(token), '_blank');
 }
+// Helper quy đổi ngày YYYY-MM-DD sang mã thứ khớp với Kế Hoạch Chi Tiêu
+function getDayCodeForPlan(dateStr) {
+    let parts = dateStr.split('-').map(Number);
+    let d = new Date(parts[0], parts[1] - 1, parts[2]);
+    const mapCodes = ['chua-nhat', 'thu-2', 'thu-3', 'thu-4', 'thu-5', 'thu-6', 'thu-7'];
+    return mapCodes[d.getDay()];
+}
 
-// 2. Lấy bảng Hệ Số Nộp Quỹ từ Kế Hoạch Chi Tiêu để nạp nhanh vào Quỹ Kiểm Toán
-async function syncFundDepositsFromKeHoach() {
-    if (!activeUserPhone) return;
+let isSyncingPlanFunds = false;
+
+// 2. Tự động cập nhật Quỹ theo đúng ngày nộp quỹ (chỉ cộng đúng ngày, không cộng vào ngày khác & không cộng đúp)
+async function autoSyncFundDepositsForCurrentDay(isManual = false) {
+    if (!activeUserPhone || !currentDay || isSyncingPlanFunds) return;
+
+    // Chỉ tự động cộng trên các ngày đã được tạo dữ liệu trong Kiểm Toán (tránh sinh ngày rác)
+    if (!masterData[currentDay]) {
+        if (isManual) alert("Ngày " + vnDate(currentDay) + " chưa được tạo dữ liệu trong mục 5. Dữ Liệu!");
+        return;
+    }
+
+    isSyncingPlanFunds = true;
     try {
         let res = await fetch(KEHOACH_DB_BASE + activeUserPhone + ".json", { cache: "no-store" });
         let khData = await res.json();
-        if (!khData || !khData.allWeeksData) return alert("Không tìm thấy dữ liệu bên Kế Hoạch Chi Tiêu!");
+        if (!khData || !khData.allWeeksData) {
+            if (isManual) alert("Không tìm thấy dữ liệu bên Kế Hoạch Chi Tiêu!");
+            return;
+        }
 
         let weekKey = getISOWeekKeyForSync(currentDay);
         let weekObj = khData.allWeeksData[weekKey];
-        if (!weekObj) {
-            let allKeys = Object.keys(khData.allWeeksData).sort().reverse();
-            if (allKeys.length === 0) return alert("Chưa có dữ liệu tuần nào bên Kế Hoạch Chi Tiêu!");
-            weekKey = allKeys[0];
-            weekObj = khData.allWeeksData[weekKey];
+        if (!weekObj || !weekObj.funds) {
+            if (isManual) alert(`Không có lịch nộp quỹ nào cho tuần ${weekKey} (${vnDate(currentDay)})!`);
+            return;
         }
 
-        let plannedFunds = (weekObj.funds || []).filter(f => f && f.name && parseFloat(f.factor) > 0);
-        if (plannedFunds.length === 0) return alert(`Tuần ${weekKey} không có quỹ nào có hệ số nộp > 0!`);
+        let todayCode = getDayCodeForPlan(currentDay);
+        let rawFunds = Array.isArray(weekObj.funds) ? weekObj.funds : Object.values(weekObj.funds);
 
-        let summaryLines = plannedFunds.map(f => {
-            let money = Math.round(parseFloat(f.factor) * 100000);
-            return `• ${f.name}: +${formatTien(money)} đ (Hệ số ${f.factor})`;
-        }).join('\n');
+        // LỌC NGHIÊM NGẶT: Chỉ lấy các quỹ có thứ nộp trùng khớp tuyệt đối với ngày đang xem (currentDay)
+        let dueFundsToday = rawFunds.filter(f => f && f.name && parseFloat(f.factor) > 0 && f.day === todayCode);
 
-        if (!confirm(`Tìm thấy kế hoạch nộp quỹ tuần ${weekKey}:\n\n${summaryLines}\n\nXác nhận nạp các khoản này vào Quỹ Kiểm Toán ngày ${vnDate(currentDay)}?`)) return;
+        if (dueFundsToday.length === 0) {
+            if (isManual) alert(`Ngày ${vnDate(currentDay)} không có lịch nộp quỹ trong Kế Hoạch tuần ${weekKey}. Không thể cộng quỹ vào ngày khác!`);
+            return;
+        }
 
-        if (!masterData[currentDay]) masterData[currentDay] = { tm: [], nh: [], quy: [], stk: [] };
         if (!masterData[currentDay].quy) masterData[currentDay].quy = [];
 
-        plannedFunds.forEach((pf, idx) => {
+        let addedSummary = [];
+        dueFundsToday.forEach((pf, idx) => {
             let money = Math.round(parseFloat(pf.factor) * 100000);
-            let existingQuy = masterData[currentDay].quy.find(q => q.name.toLowerCase() === pf.name.trim().toLowerCase());
+            let fundNameClean = pf.name.trim();
+            let syncKey = `${weekKey}_${currentDay}_${pf.id || fundNameClean.toLowerCase()}`;
+
+            // Kiểm tra chống cộng đúp trên đúng ngày currentDay
+            let alreadyApplied = masterData[currentDay].quy.some(q =>
+                (q.history || []).some(h => h.planSyncKey === syncKey)
+            );
+            if (alreadyApplied) return;
+
+            let existingQuy = masterData[currentDay].quy.find(q => q.name.trim().toLowerCase() === fundNameClean.toLowerCase());
             if (existingQuy) {
                 if (!existingQuy.storages || existingQuy.storages.length === 0) {
                     existingQuy.storages = [{ name: "Tiền mặt", v: 0 }];
@@ -4331,12 +4359,13 @@ async function syncFundDepositsFromKeHoach() {
                     type: 'nop',
                     amount: money,
                     storage: existingQuy.storages[0].name,
-                    reason: `Đồng bộ nộp quỹ theo Kế hoạch tuần ${weekKey}`
+                    reason: `Tự động nộp quỹ theo Kế hoạch tuần ${weekKey}`,
+                    planSyncKey: syncKey
                 });
             } else {
                 masterData[currentDay].quy.push({
                     id: Date.now() + idx,
-                    name: pf.name.trim(),
+                    name: fundNameClean,
                     date: currentDay,
                     storages: [{ name: "Tiền mặt", v: money }],
                     history: [{
@@ -4344,21 +4373,36 @@ async function syncFundDepositsFromKeHoach() {
                         type: 'init',
                         amount: money,
                         storage: "Tiền mặt",
-                        reason: `Tạo & nộp tự động từ Kế hoạch tuần ${weekKey}`
+                        reason: `Tự động tạo & nộp quỹ theo Kế hoạch tuần ${weekKey}`,
+                        planSyncKey: syncKey
                     }]
                 });
             }
+            addedSummary.push(`• ${fundNameClean}: +${formatTien(money)} đ`);
         });
 
-        saveMaster();
-        loadDay();
-        alert("Đã nạp tiền vào các Quỹ theo đúng Kế hoạch chi tiêu!");
+        if (addedSummary.length > 0) {
+            saveMaster();
+            renderQuy(masterData[currentDay].quy || []);
+            calcTotal();
+            if (isManual) {
+                alert(`Đã tự động cộng tiền nộp quỹ ngày ${vnDate(currentDay)}:\n\n${addedSummary.join('\n')}`);
+            }
+        } else if (isManual) {
+            alert(`Các khoản nộp quỹ của ngày ${vnDate(currentDay)} đã được tự động cập nhật trước đó rồi!`);
+        }
     } catch (e) {
         console.error(e);
-        alert("Lỗi khi tải dữ liệu từ Kế Hoạch Chi Tiêu!");
+        if (isManual) alert("Lỗi khi kiểm tra dữ liệu từ Kế Hoạch Chi Tiêu!");
+    } finally {
+        isSyncingPlanFunds = false;
     }
 }
 
+// Giữ nguyên tên hàm nút bấm cũ để không hỏng giao diện HTML
+function syncFundDepositsFromKeHoach() {
+    autoSyncFundDepositsForCurrentDay(true);
+}
 // 3. Đối chiếu số dư thực tế (Tiền mặt + Ngân hàng) với Kế Hoạch Chi Tiêu tuần
 async function compareWithKeHoach() {
     if (!activeUserPhone) return;
