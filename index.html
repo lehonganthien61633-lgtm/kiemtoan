@@ -376,6 +376,7 @@ body * { visibility: hidden; }
                 <button class="btn-main" style="background:var(--accent); color:white; border:none; flex:2;" onclick="openModal('modal-quy-add')">TẠO QUỸ MỚI</button>
                 <button class="btn-main" style="background:#333; color:white; border:none; flex:1;" onclick="openMergeQuy()">GỘP QUỸ</button>
             </div>
+                <button class="btn-main" style="background:#8e44ad; color:white; border:none; margin-top:10px;" onclick="syncFundDepositsFromKeHoach()">🔄 NẠP QUỸ THEO KẾ HOẠCH TUẦN NÀY</button>
             <div class="sub-total-box" style="border-color:var(--accent); background:#fffdf5;">TỔNG CÁC QUỸ: <span id="val-quy" style="font-size:26px; color:var(--accent)">0</span> đ</div>
         </div>
         </div>
@@ -389,6 +390,8 @@ body * { visibility: hidden; }
         <div style="display:flex; justify-content:space-between; margin-bottom:25px; border-bottom:1px dotted #ccc; padding-bottom:10px"><span>4. Tiết kiệm:</span><strong><span id="fin-stk">0</span> đ</strong></div>
         <div style="display:flex; justify-content:space-between; font-size:28px; border-top:4px double #000; padding-top:20px; color:var(--success)"><span>TỔNG GIÁ TRỊ:</span><strong><span id="fin-total">0</span> đ</strong></div>
         </div>
+        <button class="btn-main" style="background:#8e44ad; color:white; border:none; margin-top:20px;" onclick="compareWithKeHoach()">📊 ĐỐI CHIẾU VỚI KẾ HOẠCH CHI TIÊU TUẦN NÀY</button>
+        <div id="kehoach-compare-box" style="display:none; background:#fff; border:2px dashed #8e44ad; padding:20px; margin-top:15px; font-size:15px; line-height:1.8;"></div>    
         <button class="btn-main" style="background:#eee; color:#000; margin-top:30px; border-color:#ccc" onclick="clearDayData()">XOÁ TOÀN BỘ DỮ LIỆU NGÀY NÀY</button>
         </div>
 
@@ -4259,6 +4262,184 @@ function calcSplit2Remain() {
 // KẾT THÚC THÊM MỚI: LOGIC CHUYỂN TIỀN & TÁCH QUỸ
 // ===============================================
 generateCaptcha(); // Initialize Captcha on first load
+    // [BẮT ĐẦU THÊM: Liên kết & Đồng bộ dữ liệu với Kế Hoạch Chi Tiêu]
+const KEHOACH_APP_URL = "https://thientruongdev.click/"; // Đổi thành link trang Kế Hoạch Chi Tiêu của bạn
+const KEHOACH_DB_BASE = "https://kehoachthuchi-b923b-default-rtdb.asia-southeast1.firebasedatabase.app/usersData/";
+
+// Helper tính mã tuần YYYY-WW trùng khớp với Code 1
+function getISOWeekKeyForSync(dateStr) {
+    let parts = dateStr.split('-');
+    let d = new Date(Date.UTC(parseInt(parts[0]), parseInt(parts[1]) - 1, parseInt(parts[2])));
+    d.setUTCDate(d.getUTCDate() + 4 - (d.getUTCDay() || 7));
+    let year = d.getUTCFullYear();
+    let weekNo = Math.ceil((((d - new Date(Date.UTC(year, 0, 1))) / 86400000) + 1) / 7);
+    return year + '-' + String(weekNo).padStart(2, '0');
+}
+
+// 1. Chuyển nhanh sang Kế Hoạch Chi Tiêu (Tự động đăng nhập)
+function quickOpenKeHoach() {
+    if (!activeUserPhone || !systemDB[activeUserPhone]) {
+        window.open(KEHOACH_APP_URL, '_blank');
+        return;
+    }
+    let payload = { p: activeUserPhone, pw: systemDB[activeUserPhone].password };
+    let token = btoa(unescape(encodeURIComponent(JSON.stringify(payload))));
+    window.open(KEHOACH_APP_URL + "#sso=" + encodeURIComponent(token), '_blank');
+}
+
+// 2. Lấy bảng Hệ Số Nộp Quỹ từ Kế Hoạch Chi Tiêu để nạp nhanh vào Quỹ Kiểm Toán
+async function syncFundDepositsFromKeHoach() {
+    if (!activeUserPhone) return;
+    try {
+        let res = await fetch(KEHOACH_DB_BASE + activeUserPhone + ".json", { cache: "no-store" });
+        let khData = await res.json();
+        if (!khData || !khData.allWeeksData) return alert("Không tìm thấy dữ liệu bên Kế Hoạch Chi Tiêu!");
+
+        let weekKey = getISOWeekKeyForSync(currentDay);
+        let weekObj = khData.allWeeksData[weekKey];
+        if (!weekObj) {
+            let allKeys = Object.keys(khData.allWeeksData).sort().reverse();
+            if (allKeys.length === 0) return alert("Chưa có dữ liệu tuần nào bên Kế Hoạch Chi Tiêu!");
+            weekKey = allKeys[0];
+            weekObj = khData.allWeeksData[weekKey];
+        }
+
+        let plannedFunds = (weekObj.funds || []).filter(f => f && f.name && parseFloat(f.factor) > 0);
+        if (plannedFunds.length === 0) return alert(`Tuần ${weekKey} không có quỹ nào có hệ số nộp > 0!`);
+
+        let summaryLines = plannedFunds.map(f => {
+            let money = Math.round(parseFloat(f.factor) * 100000);
+            return `• ${f.name}: +${formatTien(money)} đ (Hệ số ${f.factor})`;
+        }).join('\n');
+
+        if (!confirm(`Tìm thấy kế hoạch nộp quỹ tuần ${weekKey}:\n\n${summaryLines}\n\nXác nhận nạp các khoản này vào Quỹ Kiểm Toán ngày ${vnDate(currentDay)}?`)) return;
+
+        if (!masterData[currentDay]) masterData[currentDay] = { tm: [], nh: [], quy: [], stk: [] };
+        if (!masterData[currentDay].quy) masterData[currentDay].quy = [];
+
+        plannedFunds.forEach((pf, idx) => {
+            let money = Math.round(parseFloat(pf.factor) * 100000);
+            let existingQuy = masterData[currentDay].quy.find(q => q.name.toLowerCase() === pf.name.trim().toLowerCase());
+            if (existingQuy) {
+                if (!existingQuy.storages || existingQuy.storages.length === 0) {
+                    existingQuy.storages = [{ name: "Tiền mặt", v: 0 }];
+                }
+                existingQuy.storages[0].v += money;
+                if (!existingQuy.history) existingQuy.history = [];
+                existingQuy.history.push({
+                    d: currentDay,
+                    type: 'nop',
+                    amount: money,
+                    storage: existingQuy.storages[0].name,
+                    reason: `Đồng bộ nộp quỹ theo Kế hoạch tuần ${weekKey}`
+                });
+            } else {
+                masterData[currentDay].quy.push({
+                    id: Date.now() + idx,
+                    name: pf.name.trim(),
+                    date: currentDay,
+                    storages: [{ name: "Tiền mặt", v: money }],
+                    history: [{
+                        d: currentDay,
+                        type: 'init',
+                        amount: money,
+                        storage: "Tiền mặt",
+                        reason: `Tạo & nộp tự động từ Kế hoạch tuần ${weekKey}`
+                    }]
+                });
+            }
+        });
+
+        saveMaster();
+        loadDay();
+        alert("Đã nạp tiền vào các Quỹ theo đúng Kế hoạch chi tiêu!");
+    } catch (e) {
+        console.error(e);
+        alert("Lỗi khi tải dữ liệu từ Kế Hoạch Chi Tiêu!");
+    }
+}
+
+// 3. Đối chiếu số dư thực tế (Tiền mặt + Ngân hàng) với Kế Hoạch Chi Tiêu tuần
+async function compareWithKeHoach() {
+    if (!activeUserPhone) return;
+    let box = document.getElementById('kehoach-compare-box');
+    box.style.display = 'block';
+    box.innerHTML = '<i>Đang tải dữ liệu từ Kế Hoạch Chi Tiêu...</i>';
+
+    try {
+        let res = await fetch(KEHOACH_DB_BASE + activeUserPhone + ".json", { cache: "no-store" });
+        let khData = await res.json();
+        if (!khData || !khData.allWeeksData) {
+            box.innerHTML = '<span style="color:var(--danger)">Chưa có dữ liệu bên Kế Hoạch Chi Tiêu.</span>';
+            return;
+        }
+
+        let weekKey = getISOWeekKeyForSync(currentDay);
+        let weekObj = khData.allWeeksData[weekKey];
+        if (!weekObj) {
+            let allKeys = Object.keys(khData.allWeeksData).sort().reverse();
+            if (allKeys.length === 0) {
+                box.innerHTML = '<span style="color:var(--danger)">Chưa có dữ liệu tuần nào.</span>';
+                return;
+            }
+            weekKey = allKeys[0];
+            weekObj = khData.allWeeksData[weekKey];
+        }
+
+        let bg = weekObj.banGiao || khData.banGiao || {};
+        let khQuyTuan = cleanTien(bg.tienMat) + cleanTien(bg.nganHang) + cleanTien(bg.thuNhapTM) + cleanTien(bg.thuNhapNH);
+
+        let khTongChi = 0;
+        let exp = weekObj.expenses || {};
+        Object.values(exp).forEach(dayObj => {
+            if (!dayObj) return;
+            Object.values(dayObj).forEach(catArr => {
+                let arr = Array.isArray(catArr) ? catArr : Object.values(catArr || {});
+                arr.forEach(item => { if (item) khTongChi += Number(item.total) || 0; });
+            });
+        });
+
+        let data = masterData[currentDay] || { tm: [], nh: [] };
+        let thucTeTM = 0;
+        denoms.forEach((m, i) => { thucTeTM += (parseInt(data.tm && data.tm[i]) || 0) * m; });
+        let thucTeNH = (data.nh || []).reduce((s, x) => s + cleanTien(x.v), 0);
+        let thucTeLuuDong = thucTeTM + thucTeNH;
+        let duKienConLai = khQuyTuan - khTongChi;
+        let chenhLech = thucTeLuuDong - duKienConLai;
+
+        box.innerHTML = `
+            <div style="font-weight:bold; color:#8e44ad; text-align:center; margin-bottom:10px; font-size:16px;">ĐỐI CHIẾU KẾ HOẠCH TUẦN ${weekKey}</div>
+            <div style="display:flex; justify-content:space-between;"><span>• Tổng quỹ tuần kế hoạch:</span> <b>${formatTien(khQuyTuan)} đ</b></div>
+            <div style="display:flex; justify-content:space-between;"><span>• Tổng chi dự kiến tuần:</span> <b style="color:var(--danger)">${formatTien(khTongChi)} đ</b></div>
+            <div style="display:flex; justify-content:space-between;"><span>• Số dư dự kiến còn lại cuối tuần:</span> <b>${formatTien(duKienConLai)} đ</b></div>
+            <div style="display:flex; justify-content:space-between; border-top:1px dotted #ccc; margin-top:8px; padding-top:8px;"><span>• Tiền mặt + Ngân hàng thực tế (${vnDate(currentDay)}):</span> <b style="color:var(--info)">${formatTien(thucTeLuuDong)} đ</b></div>
+            <div style="display:flex; justify-content:space-between;"><span>• Chênh lệch so với dự kiến còn lại:</span> <b style="color:${chenhLech >= 0 ? 'var(--success)' : 'var(--danger)'}">${chenhLech >= 0 ? '+' : ''}${formatTien(chenhLech)} đ</b></div>
+        `;
+    } catch (e) {
+        console.error(e);
+        box.innerHTML = '<span style="color:var(--danger)">Lỗi khi kết nối dữ liệu Kế Hoạch Chi Tiêu!</span>';
+    }
+}
+
+// 4. Tự động đăng nhập khi mở nhanh từ Kế Hoạch Chi Tiêu sang
+(async function checkAutoSSOFromKeHoach() {
+    if (!window.location.hash.startsWith("#sso=")) return;
+    try {
+        let token = decodeURIComponent(window.location.hash.substring(5));
+        let creds = JSON.parse(decodeURIComponent(escape(atob(token))));
+        history.replaceState(null, "", window.location.pathname + window.location.search);
+
+        await loadServerDB();
+        if (creds && creds.p && systemDB[creds.p] && systemDB[creds.p].password === creds.pw) {
+            document.getElementById('login-phone').value = creds.p;
+            document.getElementById('login-pass').value = creds.pw;
+            handleLogin();
+        }
+    } catch (e) {
+        console.error("SSO Error:", e);
+    }
+})();
+// [KẾT THÚC THÊM]
 </script>
 </body>
 </html>
